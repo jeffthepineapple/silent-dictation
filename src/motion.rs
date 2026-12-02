@@ -42,7 +42,7 @@ pub(crate) fn start(device_path: Option<CString>, wake: cpui::Waker) -> Feed {
         };
         loop {
             let result = connect(device_path.as_deref())
-                .and_then(|(hid, name)| stream(hid, name, started, &requests, &send));
+                .and_then(|tracker| stream(tracker, started, &requests, &send));
             match result {
                 Ok(true) => continue,
                 Ok(false) => break,
@@ -67,9 +67,9 @@ pub(crate) fn start(device_path: Option<CString>, wake: cpui::Waker) -> Feed {
 }
 
 pub(crate) fn probe(path: Option<&std::ffi::CStr>) -> Result<(), String> {
-    let (hid, name) = connect(path)?;
+    let Tracker { hid, name, period } = connect(path)?;
     let start = Instant::now();
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder::new(period);
     let mut samples = 0;
     let mut first = 0.0;
     let mut last = 0.0;
@@ -110,21 +110,25 @@ pub(crate) fn probe(path: Option<&std::ffi::CStr>) -> Result<(), String> {
     Ok(())
 }
 
-fn connect(path: Option<&std::ffi::CStr>) -> Result<(HidDevice, String), String> {
+struct Tracker {
+    hid: HidDevice,
+    name: String,
+    period: f64,
+}
+
+fn connect(path: Option<&std::ffi::CStr>) -> Result<Tracker, String> {
     let api = HidApi::new().map_err(|e| format!("Could not enumerate HID devices: {e}"))?;
     if let Some(path) = path {
         let label = path.to_string_lossy();
         let hid = api
             .open_path(path)
             .map_err(|e| format!("Could not open {label}: {e}"))?;
-        return enable(hid, &label).map(|hid| {
-            let name = hid
-                .get_product_string()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| label.into_owned());
-            (hid, name)
-        });
+        let name = hid
+            .get_product_string()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| label.into_owned());
+        return enable(hid, name);
     }
 
     let mut devices: Vec<_> = api
@@ -137,8 +141,8 @@ fn connect(path: Option<&std::ffi::CStr>) -> Result<(HidDevice, String), String>
         let name = info.product_string().unwrap_or("Sony head tracker");
         let path = info.path();
         match api.open_path(path) {
-            Ok(hid) => match enable(hid, name) {
-                Ok(hid) => return Ok((hid, name.to_owned())),
+            Ok(hid) => match enable(hid, name.to_owned()) {
+                Ok(tracker) => return Ok(tracker),
                 Err(message) => {
                     problem.get_or_insert(message);
                 }
@@ -158,7 +162,7 @@ fn connect(path: Option<&std::ffi::CStr>) -> Result<(HidDevice, String), String>
     }))
 }
 
-fn enable(hid: HidDevice, name: &str) -> Result<HidDevice, String> {
+fn enable(hid: HidDevice, name: String) -> Result<Tracker, String> {
     // SonyTrackerLinux uses the Android v1 custom-sensor collection with report IDs 1 and 2.
     let mut descriptor = [0; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
     let size = hid
@@ -169,6 +173,8 @@ fn enable(hid: HidDevice, name: &str) -> Result<HidDevice, String> {
             "{name} does not expose the Sony head-tracker HID collection."
         ));
     }
+    let period = report_period(&descriptor[..size])
+        .ok_or_else(|| format!("{name} uses an unsupported head-tracker report interval."))?;
     let mut feature = [0; 64];
     feature[0] = 2;
     let size = hid
@@ -181,12 +187,47 @@ fn enable(hid: HidDevice, name: &str) -> Result<HidDevice, String> {
     }
     hid.send_feature_report(&[1, 3])
         .map_err(|e| format!("Cannot enable {name} head tracking: {e}"))?;
-    Ok(hid)
+    Ok(Tracker { hid, name, period })
+}
+
+fn report_period(descriptor: &[u8]) -> Option<f64> {
+    descriptor.windows(22).find_map(|field| {
+        // The enable report sets the six-bit interval field to logical zero.
+        let [
+            0x0a,
+            0x0e,
+            0x03,
+            0x15,
+            0,
+            0x25,
+            0x3f,
+            0x35,
+            minimum,
+            0x45,
+            _,
+            0x75,
+            6,
+            0x95,
+            1,
+            0x66,
+            1,
+            0x10,
+            0x55,
+            exponent,
+            0xb1,
+            2,
+        ] = *field
+        else {
+            return None;
+        };
+        let exponent = ((exponent as i8) << 4) >> 4;
+        let period = f64::from(minimum as i8) * 10_f64.powi(i32::from(exponent));
+        (period > 0.0 && period < MAX_GAP).then_some(period)
+    })
 }
 
 fn stream(
-    hid: HidDevice,
-    name: String,
+    Tracker { hid, name, period }: Tracker,
     started: Instant,
     requests: &Receiver<()>,
     send: &impl Fn(Event) -> bool,
@@ -194,7 +235,7 @@ fn stream(
     if !send(Event::Connected(name.clone())) {
         return Ok(false);
     }
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder::new(period);
     let mut last_packet = Instant::now();
     loop {
         match requests.try_recv() {
@@ -268,18 +309,36 @@ impl Packet {
     }
 }
 
-#[derive(Default)]
-struct Decoder(Option<(Packet, f64)>);
+struct Decoder {
+    period: f64,
+    previous: Option<(Packet, f64, f64)>,
+}
 
 impl Decoder {
-    fn sample(&mut self, current: Packet, time: f64) -> Option<Option<Sample>> {
-        let Some((prior, then)) = self.0.replace((current, time)) else {
+    fn new(period: f64) -> Self {
+        Self {
+            period,
+            previous: None,
+        }
+    }
+
+    fn sample(&mut self, current: Packet, arrival: f64) -> Option<Option<Sample>> {
+        let Some((prior, old_arrival, old_time)) =
+            self.previous.replace((current, arrival, arrival))
+        else {
             return Some(None);
         };
-        let dt = time - then;
-        if current.discontinuity != prior.discontinuity || !(0.0 < dt && dt <= MAX_GAP) {
+        let expected = old_time + self.period;
+        let skew = arrival - expected;
+        if current.discontinuity != prior.discontinuity
+            || arrival - old_arrival > MAX_GAP
+            || skew.abs() > MAX_GAP
+        {
             return None;
         }
+        // Hidraw can return several queued reports at once; only use arrival to correct clock drift.
+        let time = expected + 0.02 * skew.clamp(-self.period, self.period);
+        self.previous = Some((current, arrival, time));
         // Both rotations map the reference to the headset. Their quotient cancels the reference.
         let [w, x, y, z] = current.q;
         let [a, b, c, d] = prior.q;
@@ -292,7 +351,7 @@ impl Decoder {
         let length = norm(axis);
         let sign = if scalar < 0.0 { -1.0 } else { 1.0 };
         let scale = if length > 0.0 {
-            sign * 2.0 * length.atan2(scalar.abs()) / (length * dt)
+            sign * 2.0 * length.atan2(scalar.abs()) / (length * self.period)
         } else {
             0.0
         };
@@ -321,7 +380,7 @@ mod tests {
 
     #[test]
     fn zero_gyro_sony_reports_yield_signed_rotation_without_pi_spike() {
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new(0.02);
         let near_pi = Packet::decode(&report(32760, 0)).unwrap();
         let past_pi = Packet::decode(&report(-32760, 0)).unwrap();
         assert!(decoder.sample(near_pi, 0.0).unwrap().is_none());
@@ -336,12 +395,31 @@ mod tests {
         let mut wrong_id = report(0, 0);
         wrong_id[0] = 2;
         assert!(Packet::decode(&wrong_id).is_none());
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new(0.02);
         let packet = Packet::decode(&report(0, 255)).unwrap();
         decoder.sample(packet, 0.0);
         let reset = Packet::decode(&report(999, 0)).unwrap();
         assert!(decoder.sample(reset, 0.02).is_none());
         assert!(decoder.sample(reset, 0.30).is_none());
         assert_eq!(decoder.sample(reset, 0.32).unwrap().unwrap().rate, [0.0; 3]);
+    }
+
+    #[test]
+    fn batched_xm6_reports_use_the_advertised_interval() {
+        let field = [
+            0x0a, 0x0e, 0x03, 0x15, 0x00, 0x25, 0x3f, 0x35, 0x28, 0x45, 0x29, 0x75, 0x06, 0x95,
+            0x01, 0x66, 0x01, 0x10, 0x55, 0x0d, 0xb1, 0x02,
+        ];
+        let period = report_period(&field).unwrap();
+        assert!((period - 0.040).abs() < 1e-9);
+        let mut decoder = Decoder::new(period);
+        let decode = |x| Packet::decode(&report(x, 0)).unwrap();
+        decoder.sample(decode(0), 0.0);
+        let a = decoder.sample(decode(256), 0.08).unwrap().unwrap();
+        let b = decoder.sample(decode(512), 0.08).unwrap().unwrap();
+        let rate = 256.0 * std::f64::consts::PI / 32767.0 / 0.040;
+        assert!((a.rate[0] - rate).abs() < 1e-9);
+        assert!((b.rate[0] - rate).abs() < 1e-9);
+        assert!((b.time - a.time - period).abs() < 0.001);
     }
 }
