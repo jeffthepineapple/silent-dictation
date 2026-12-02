@@ -4,7 +4,7 @@ A prototype for recognizing a small vocabulary from headset motion.
 
 ## Linux with Sony head tracking
 
-Build the native [CPUI](https://crates.io/crates/cpui) app with Rust 1.89 or later. Use a Wayland or X11 desktop. Spoken takes also need FFmpeg with PulseAudio input and a working default microphone. PipeWire with `pipewire-pulse` works as a PulseAudio server.
+Build the native [CPUI](https://crates.io/crates/cpui) app with Rust 1.89 or later. Use a Wayland or X11 desktop. Spoken takes need FFmpeg with PulseAudio input, `pactl`, and a built-in or USB microphone. PipeWire with `pipewire-pulse` works as a PulseAudio server.
 
 1. Pair and connect your WH-1000XM6 over Bluetooth.
 2. Install the udev rule so your active desktop user can open its head-tracker interface. Do not run the app as root.
@@ -26,6 +26,8 @@ The probe prints live-stream sample counts and peak motion over five seconds. Mo
 The **Live motion** panel shows three seconds of angular rate. The app reads the Android Head Tracker v1 HID reports using the protocol documented by [SonyTrackerLinux](https://github.com/kdani3/SonyTrackerLinux). It derives angular rate from orientation and uses no acceleration or OpenTrack network stream. Train new models on Linux; the AirPods dataset and the Sony dataset are not interchangeable.
 
 Press **Space** to start or save a take. Press **Esc** to cancel. Start with a spoken take and then mouth the same phrase silently. Record the idle and head-movement controls in **Collect**. Choose **Train models** after completing pairs for at least two phrases. **Try it** uses the combined model. **Evaluate** requires models for all six phrases and compares their predictions with the spoken-only model.
+
+The app uses your default microphone if it is a built-in or USB input. If your default is Bluetooth, it picks an available built-in or USB input instead. It does not change your system defaults or activate the headset microphone. To pick a specific microphone, find its source name with `pactl list short sources`, then launch with `SILENT_DICTATION_MICROPHONE=<source-name> cargo run --locked --release`. Silent takes and controls need no microphone.
 
 Linux recordings stay under `$XDG_DATA_HOME/silent-dictation`, or `~/.local/share/silent-dictation` when `XDG_DATA_HOME` is unset. Use `--data-dir PATH` to pick a different location. Spoken takes save mono 16-bit, 16 kHz WAV files. Other modes never open the microphone. To enable local transcripts, supply a Linux Cactus Python environment and weights with `SILENT_DICTATION_WHISTLE_PYTHON` and `SILENT_DICTATION_WHISTLE_WEIGHTS`. The app can record and train without Whistle.
 

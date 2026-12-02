@@ -1,5 +1,7 @@
 use crate::dataset::Result;
+use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     env,
     fs::File,
     io::{Read, Write},
@@ -9,19 +11,87 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Deserialize)]
+struct PulseSource {
+    name: String,
+    description: String,
+    properties: BTreeMap<String, String>,
+}
+
+impl PulseSource {
+    fn local_microphone(&self) -> bool {
+        self.properties
+            .get("device.api")
+            .is_some_and(|api| api == "alsa")
+            && !self.name.ends_with(".monitor")
+            && self
+                .properties
+                .get("device.class")
+                .is_none_or(|class| class != "monitor")
+    }
+
+    fn priority(&self) -> u32 {
+        self.properties
+            .get("priority.session")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+fn select_microphone<'a>(
+    sources: &'a [PulseSource],
+    preferred: Option<&str>,
+    default: &str,
+) -> Result<&'a PulseSource> {
+    let local = || sources.iter().filter(|source| source.local_microphone());
+    if let Some(name) = preferred {
+        return local().find(|source| source.name == name).ok_or_else(|| {
+            format!("Microphone {name} is not an available built-in or USB input. Set SILENT_DICTATION_MICROPHONE to an ALSA input listed by pactl.").into()
+        });
+    }
+    local().find(|source| source.name == default).or_else(|| local().max_by_key(|source| source.priority()))
+        .ok_or_else(|| "No built-in or USB microphone found. Connect one for spoken takes. The Bluetooth microphone stays off during motion tracking.".into())
+}
+
+fn pactl(args: &[&str]) -> Result<Vec<u8>> {
+    let output = Command::new("pactl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("Cannot list microphones with pactl: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Cannot query the PulseAudio microphone list: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(output.stdout)
+}
+
 pub(crate) struct Microphone {
     child: ManagedChild,
     wav: tempfile::NamedTempFile,
     log: File,
+    source: String,
 }
 
 impl Microphone {
     pub fn start(recordings: &Path) -> Result<Self> {
+        let sources: Vec<PulseSource> =
+            serde_json::from_slice(&pactl(&["-f", "json", "list", "sources"])?)?;
+        let preferred = env::var("SILENT_DICTATION_MICROPHONE").ok();
+        let default = if preferred.is_none() {
+            String::from_utf8(pactl(&["get-default-source"])?)?
+        } else {
+            String::new()
+        };
+        let source = select_microphone(&sources, preferred.as_deref(), default.trim())?;
         let wav = tempfile::Builder::new()
             .suffix(".wav")
             .tempfile_in(recordings)?;
         let log = tempfile::tempfile()?;
         let child = Command::new("ffmpeg")
+            .env("PULSE_PROP", "node.dont-fallback=true node.dont-move=true")
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -29,8 +99,10 @@ impl Microphone {
                 "-y",
                 "-f",
                 "pulse",
+                "-stream_name",
+                "Silent Dictation",
                 "-i",
-                "default",
+                &source.name,
                 "-ac",
                 "1",
                 "-ar",
@@ -50,7 +122,12 @@ impl Microphone {
             child: ManagedChild(child),
             wav,
             log,
+            source: source.description.clone(),
         })
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     pub fn finish(self, output: &Path) -> Result<()> {
@@ -58,6 +135,7 @@ impl Microphone {
             mut child,
             wav,
             log,
+            source,
         } = self;
         if let Some(mut input) = child.0.stdin.take() {
             let _ = input.write_all(b"q\n");
@@ -75,7 +153,7 @@ impl Microphone {
             || spec.bits_per_sample != 16
             || spec.sample_format != hound::SampleFormat::Int
         {
-            return Err("The default microphone did not save usable 16 kHz audio. Check the input and redo the spoken take.".into());
+            return Err(format!("The microphone ({source}) did not save usable 16 kHz audio. Check the input and redo the spoken take.").into());
         }
         wav.as_file().sync_all()?;
         wav.persist_noclobber(output)?;
@@ -173,5 +251,31 @@ fn stop(child: &mut Child) {
     if matches!(child.try_wait(), Ok(None)) {
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bluetooth_default_and_monitors_do_not_route_audio_to_the_headset() {
+        let sources: Vec<PulseSource> = serde_json::from_str(r#"[
+            {"name":"bluez_input.xm6","description":"XM6","properties":{"device.api":"bluez5","priority.session":"4000"}},
+            {"name":"alsa_output.local.monitor","description":"Monitor","properties":{"device.api":"alsa","device.class":"monitor","priority.session":"3000"}},
+            {"name":"alsa_input.pci","description":"Laptop","properties":{"device.api":"alsa","priority.session":"1000"}},
+            {"name":"alsa_input.usb","description":"USB","properties":{"device.api":"alsa","priority.session":"2000"}}
+        ]"#).unwrap();
+        let choose = |preferred, default| {
+            select_microphone(&sources, preferred, default).map(|source| source.name.as_str())
+        };
+        assert_eq!(choose(None, "bluez_input.xm6").unwrap(), "alsa_input.usb");
+        assert_eq!(choose(None, "alsa_input.pci").unwrap(), "alsa_input.pci");
+        assert_eq!(
+            choose(Some("alsa_input.pci"), "bluez_input.xm6").unwrap(),
+            "alsa_input.pci"
+        );
+        assert!(choose(Some("bluez_input.xm6"), "alsa_input.pci").is_err());
+        assert!(select_microphone(&sources[..2], None, "bluez_input.xm6").is_err());
     }
 }

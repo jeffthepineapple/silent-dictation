@@ -267,10 +267,9 @@ impl Desktop {
         ui.card().w_fill().gap(10).children(|ui| {
             if let Some(target) = target {
                 let (label, instruction) = match target {
-                    Target::Pair(_, Phase::Spoken) => (
-                        "Spoken take · microphone on while recording",
-                        "Say the phrase once at a natural pace.",
-                    ),
+                    Target::Pair(_, Phase::Spoken) => {
+                        ("Spoken take", "Say the phrase once at a natural pace.")
+                    }
                     Target::Pair(_, Phase::Silent) => (
                         "Silent take · motion only",
                         "Mouth the same phrase without speaking.",
@@ -291,6 +290,14 @@ impl Desktop {
                 ui.text(label).muted();
                 ui.title(self.session.title(target).unwrap_or("No recording prompt"));
                 ui.text(instruction);
+                if target.spoken() {
+                    if let Some(source) = self.session.microphone_name() {
+                        ui.text(format_args!("Microphone: {source}")).muted();
+                    } else {
+                        ui.text("Built-in or USB microphone. Bluetooth microphone stays off.")
+                            .muted();
+                    }
+                }
                 let recording = self.session.recording();
                 let live = self.session.live_hz().is_some();
                 let pending = self.session.saving();

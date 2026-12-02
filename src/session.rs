@@ -247,6 +247,14 @@ impl Session {
         }
     }
 
+    pub fn microphone_name(&self) -> Option<&str> {
+        self.capture
+            .as_ref()?
+            .microphone
+            .as_ref()
+            .map(Microphone::source)
+    }
+
     fn begin_take(&mut self, target: Target) -> Result<()> {
         let title = self
             .title(target)
