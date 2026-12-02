@@ -1,8 +1,39 @@
 # Silent Dictation
 
-A standalone macOS 14+ prototype for recognizing a small vocabulary from AirPods motion. It keeps the dataset and models under `~/Library/Application Support/Silent Dictation/`.
+A prototype for recognizing a small vocabulary from headset motion.
 
-## Run
+## Linux with Sony head tracking
+
+Build the native [CPUI](https://crates.io/crates/cpui) app with Rust 1.89 or later. Use a Wayland or X11 desktop. Spoken takes also need FFmpeg with PulseAudio input and a working default microphone. PipeWire with `pipewire-pulse` works as a PulseAudio server.
+
+1. Pair and connect your WH-1000XM6 over Bluetooth.
+2. Install the udev rule so your active desktop user can open its head-tracker interface. Do not run the app as root.
+
+   ```sh
+   sudo install -m 644 packaging/71-silent-dictation.rules /etc/udev/rules.d/
+   sudo udevadm control --reload-rules
+   ```
+
+3. Disconnect and reconnect the headphones to apply the rule. Then run:
+
+   ```sh
+   cargo run --locked --release -- --probe
+   cargo run --locked --release
+   ```
+
+The probe prints live-stream sample counts and peak motion over five seconds. Move your head during the probe. The app finds Sony head trackers automatically. Use `--device /dev/hidrawN` to pick a specific interface. Exit the OpenTrack tracker before running Silent Dictation so both apps do not configure the same headset.
+
+The **Live motion** panel shows three seconds of angular rate. The app reads the Android Head Tracker v1 HID reports using the protocol documented by [SonyTrackerLinux](https://github.com/kdani3/SonyTrackerLinux). It derives angular rate from orientation and uses no acceleration or OpenTrack network stream. Train new models on Linux; the AirPods dataset and the Sony dataset are not interchangeable.
+
+Press **Space** to start or save a take. Press **Esc** to cancel. Start with a spoken take and then mouth the same phrase silently. Record the idle and head-movement controls in **Collect**. Choose **Train models** after completing pairs for at least two phrases. **Try it** uses the combined model. **Evaluate** requires models for all six phrases and compares their predictions with the spoken-only model.
+
+Linux recordings stay under `$XDG_DATA_HOME/silent-dictation`, or `~/.local/share/silent-dictation` when `XDG_DATA_HOME` is unset. Use `--data-dir PATH` to pick a different location. Spoken takes save mono 16-bit, 16 kHz WAV files. Other modes never open the microphone. To enable local transcripts, supply a Linux Cactus Python environment and weights with `SILENT_DICTATION_WHISTLE_PYTHON` and `SILENT_DICTATION_WHISTLE_WEIGHTS`. The app can record and train without Whistle.
+
+## macOS with AirPods
+
+The original Swift app requires macOS 14 or later. It keeps the dataset and models under `~/Library/Application Support/Silent Dictation/`.
+
+### Run
 
 ```sh
 ./scripts/build.sh

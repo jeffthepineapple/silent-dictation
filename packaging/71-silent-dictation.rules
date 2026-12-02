@@ -1,0 +1,1 @@
+SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0F8A.*", TAG+="uaccess"
