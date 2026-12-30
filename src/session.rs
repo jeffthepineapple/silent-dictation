@@ -1,5 +1,5 @@
 use crate::{
-    audio::{Microphone, Whistle},
+    audio::{self, Microphone, MicrophoneInput, Playback, Whistle},
     classifier::{Model, Prediction, Trace},
     dataset::{
         self, Dataset, ModelSpec, Phase, Result, Store, Take, Target, Transcript, TrialResult,
@@ -27,6 +27,9 @@ pub(crate) struct Session {
     pub motion: VecDeque<Sample>,
     pub headset: Option<String>,
     pub motion_status: String,
+    pub microphones: Option<Result<Vec<MicrophoneInput>>>,
+    microphone_scan: Option<Receiver<Result<Vec<MicrophoneInput>>>>,
+    playback: Option<(Uuid, Playback)>,
     feed: Option<Feed>,
     capture: Option<Capture>,
     current_model: Option<Rc<Model>>,
@@ -77,6 +80,9 @@ impl Session {
             motion: VecDeque::new(),
             headset: None,
             motion_status: "Looking for a Sony headset…".into(),
+            microphones: None,
+            microphone_scan: None,
+            playback: None,
             feed: None,
             capture: None,
             current_model,
@@ -138,6 +144,19 @@ impl Session {
                 Err(e) => Err(e),
             };
             if let Err(e) = saved {
+                self.notice = Some(e.to_string());
+            }
+        }
+        if let Some(result) = poll(&mut self.microphone_scan) {
+            self.microphones = Some(result);
+        }
+        if let Some(result) = self
+            .playback
+            .as_ref()
+            .and_then(|(_, player)| player.result())
+        {
+            self.playback = None;
+            if let Err(e) = result {
                 self.notice = Some(e.to_string());
             }
         }
@@ -247,6 +266,45 @@ impl Session {
         }
     }
 
+    pub fn refresh_microphones(&mut self, wake: Waker) {
+        if self.microphone_scan.is_none() {
+            self.microphones = None;
+            self.microphone_scan = Some(background(wake, audio::microphone_inputs));
+        }
+    }
+
+    pub fn set_microphone(&mut self, selected: Option<String>) -> Result<()> {
+        let old = std::mem::replace(&mut self.data.microphone, selected);
+        if let Err(e) = self.store.save(&self.data) {
+            self.data.microphone = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn playing(&self, id: Uuid) -> bool {
+        self.playback.as_ref().is_some_and(|(take, _)| *take == id)
+    }
+
+    pub fn stop_playback(&mut self) {
+        self.playback = None;
+    }
+
+    pub fn toggle_playback(&mut self, id: Uuid, wake: Waker) {
+        let was_playing = self.playing(id);
+        self.stop_playback();
+        if was_playing || self.busy() {
+            return;
+        }
+        match Playback::start(&self.store.audio_path(id), wake) {
+            Ok(player) => {
+                self.notice = None;
+                self.playback = Some((id, player));
+            }
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+    }
+
     pub fn microphone_name(&self) -> Option<&str> {
         self.capture
             .as_ref()?
@@ -256,6 +314,7 @@ impl Session {
     }
 
     fn begin_take(&mut self, target: Target) -> Result<()> {
+        self.stop_playback();
         let title = self
             .title(target)
             .ok_or("No recording prompt selected.")?
@@ -269,7 +328,10 @@ impl Session {
         let wall = SystemTime::now();
         let started = feed.started.elapsed().as_secs_f64();
         let microphone = if target.spoken() {
-            Some(Microphone::start(&self.store.recordings())?)
+            Some(Microphone::start(
+                &self.store.recordings(),
+                self.data.microphone.as_deref(),
+            )?)
         } else {
             None
         };

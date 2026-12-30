@@ -160,6 +160,8 @@ pub(crate) struct Dataset {
     pub takes: Vec<Take>,
     pub evaluations: Vec<Evaluation>,
     pub model: Option<ModelSpec>,
+    #[serde(default)]
+    pub microphone: Option<String>,
 }
 
 impl Default for Dataset {
@@ -175,6 +177,7 @@ impl Default for Dataset {
             takes: Vec::new(),
             evaluations: Vec::new(),
             model: None,
+            microphone: None,
         }
     }
 }
@@ -185,6 +188,18 @@ impl Dataset {
             .iter()
             .rev()
             .find(|t| t.superseded_by.is_none() && t.target == target)
+    }
+
+    pub fn latest_spoken_pair(&self) -> Option<Pair> {
+        self.takes.iter().rev().find_map(|take| match take.target {
+            Target::Pair(pair, Phase::Spoken)
+                if take.superseded_by.is_none()
+                    && self.phrases.iter().any(|phrase| phrase.id == pair.phrase) =>
+            {
+                Some(pair)
+            }
+            _ => None,
+        })
     }
 
     pub fn complete(&self, pair: Pair) -> bool {

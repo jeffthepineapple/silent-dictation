@@ -7,6 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
 };
@@ -46,7 +47,7 @@ fn select_microphone<'a>(
     let local = || sources.iter().filter(|source| source.local_microphone());
     if let Some(name) = preferred {
         return local().find(|source| source.name == name).ok_or_else(|| {
-            format!("Microphone {name} is not an available built-in or USB input. Set SILENT_DICTATION_MICROPHONE to an ALSA input listed by pactl.").into()
+            format!("Microphone {name} is not an available built-in or USB input. Open Microphone to choose a connected input.").into()
         });
     }
     local().find(|source| source.name == default).or_else(|| local().max_by_key(|source| source.priority()))
@@ -68,6 +69,34 @@ fn pactl(args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+fn pulse_sources() -> Result<Vec<PulseSource>> {
+    Ok(serde_json::from_slice(&pactl(&[
+        "-f", "json", "list", "sources",
+    ])?)?)
+}
+
+pub(crate) struct MicrophoneInput {
+    pub name: String,
+    pub description: String,
+}
+
+pub(crate) fn microphone_inputs() -> Result<Vec<MicrophoneInput>> {
+    let mut inputs: Vec<_> = pulse_sources()?
+        .into_iter()
+        .filter(PulseSource::local_microphone)
+        .map(|source| MicrophoneInput {
+            name: source.name,
+            description: source.description,
+        })
+        .collect();
+    inputs.sort_unstable_by(|left, right| {
+        left.description
+            .cmp(&right.description)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(inputs)
+}
+
 pub(crate) struct Microphone {
     child: ManagedChild,
     wav: tempfile::NamedTempFile,
@@ -76,16 +105,16 @@ pub(crate) struct Microphone {
 }
 
 impl Microphone {
-    pub fn start(recordings: &Path) -> Result<Self> {
-        let sources: Vec<PulseSource> =
-            serde_json::from_slice(&pactl(&["-f", "json", "list", "sources"])?)?;
-        let preferred = env::var("SILENT_DICTATION_MICROPHONE").ok();
+    pub fn start(recordings: &Path, selection: Option<&str>) -> Result<Self> {
+        let sources = pulse_sources()?;
+        let configured = env::var("SILENT_DICTATION_MICROPHONE").ok();
+        let preferred = selection.or(configured.as_deref());
         let default = if preferred.is_none() {
             String::from_utf8(pactl(&["get-default-source"])?)?
         } else {
             String::new()
         };
-        let source = select_microphone(&sources, preferred.as_deref(), default.trim())?;
+        let source = select_microphone(&sources, preferred, default.trim())?;
         let wav = tempfile::Builder::new()
             .suffix(".wav")
             .tempfile_in(recordings)?;
@@ -166,6 +195,75 @@ struct ManagedChild(Child);
 impl Drop for ManagedChild {
     fn drop(&mut self) {
         stop(&mut self.0);
+    }
+}
+
+pub(crate) struct Playback {
+    cancel: Option<Sender<()>>,
+    complete: Receiver<Result<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Playback {
+    pub fn start(path: &Path, wake: cpui::Waker) -> Result<Self> {
+        let log = tempfile::tempfile()?;
+        let mut child = ManagedChild(
+            Command::new("paplay")
+                .arg("--stream-name=Silent Dictation playback")
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(log.try_clone()?)
+                .spawn()
+                .map_err(|e| format!("Cannot play the take with paplay: {e}"))?,
+        );
+        let (cancel, stop) = mpsc::channel();
+        let (finished, complete) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = (|| {
+                loop {
+                    if let Some(status) = child.0.try_wait()? {
+                        return if status.success() {
+                            Ok(())
+                        } else {
+                            Err(format!("Could not play the take. {}", detail(&log)?).into())
+                        };
+                    }
+                    if stop.recv_timeout(Duration::from_millis(25))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return Ok(());
+                    }
+                }
+            })();
+            drop(child);
+            let _ = finished.send(result);
+            wake.wake();
+        });
+        Ok(Self {
+            cancel: Some(cancel),
+            complete,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn result(&self) -> Option<Result<()>> {
+        match self.complete.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Playback stopped unexpectedly.".into()))
+            }
+        }
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.cancel.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

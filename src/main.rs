@@ -16,6 +16,8 @@ use std::{
     process::{Command, ExitCode},
 };
 
+const MICROPHONE_DIALOG: &str = "microphone-input";
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -134,6 +136,10 @@ impl App for Desktop {
                 });
             }
         });
+        self.microphone_dialog(ui);
+        if ui.is_dialog_open(MICROPHONE_DIALOG) {
+            return;
+        }
         if ui.key_pressed(Key::Escape) {
             if self.edits.is_some() {
                 self.edits = None;
@@ -183,6 +189,15 @@ impl Desktop {
             {
                 self.show_motion = !self.show_motion;
             }
+            if ui
+                .button("Microphone")
+                .outline()
+                .disabled(self.session.busy())
+                .clicked()
+            {
+                self.session.refresh_microphones(ui.waker());
+                ui.open_dialog(MICROPHONE_DIALOG);
+            }
             if ui.button("Local recordings").ghost().clicked() {
                 match Command::new("xdg-open")
                     .arg(self.session.store.recordings())
@@ -203,15 +218,20 @@ impl Desktop {
             }
         });
         ui.row().w_fill().gap(12).children(|ui| {
-            ui.tabs(
-                &mut self.page,
-                &[
-                    (Page::Collect, "Collect"),
-                    (Page::Practice, "Try it"),
-                    (Page::Evaluate, "Evaluate"),
-                ],
-            )
-            .disabled(self.session.busy() || self.edits.is_some());
+            if ui
+                .tabs(
+                    &mut self.page,
+                    &[
+                        (Page::Collect, "Collect"),
+                        (Page::Practice, "Try it"),
+                        (Page::Evaluate, "Evaluate"),
+                    ],
+                )
+                .disabled(self.session.busy() || self.edits.is_some())
+                .changed()
+            {
+                self.session.stop_playback();
+            }
             ui.spacer();
             if let Some(hz) = self.session.live_hz() {
                 ui.badge(format_args!("Streaming · {hz:.1} Hz"))
@@ -221,6 +241,59 @@ impl Desktop {
             }
         });
         ui.separator();
+    }
+
+    fn microphone_dialog(&mut self, ui: &mut Ui<'_>) {
+        let action = ui.dialog(MICROPHONE_DIALOG).title("Microphone")
+            .children(|ui| {
+                let current = self.session.data.microphone.as_deref();
+                let mut selection = current;
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.text("Choose a built-in or USB microphone for spoken takes.");
+                    ui.radio(&mut selection, None, "Automatic");
+                    match self.session.microphones.as_ref() {
+                        Some(Ok(inputs)) => {
+                            for input in inputs {
+                                ui.key(&input.name, |ui| {
+                                    ui.radio(&mut selection, Some(input.name.as_str()), &input.description)
+                                        .tooltip(&input.name);
+                                });
+                            }
+                            if inputs.is_empty() {
+                                ui.text("No built-in or USB microphones found.").muted();
+                            }
+                            if current.is_some_and(|name| !inputs.iter().any(|input| input.name == name)) {
+                                ui.text("The saved microphone is disconnected. Choose Automatic or a connected input.").muted();
+                            }
+                        }
+                        Some(Err(error)) => { ui.text(error).muted(); }
+                        None => { ui.text("Looking for microphones…").muted(); }
+                    }
+                    ui.text("The Bluetooth microphone stays off to keep Sony motion connected.").muted();
+                });
+                let (refresh, close) = ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    let refresh = ui.button("Refresh inputs").outline()
+                        .disabled(self.session.microphones.is_none()).clicked();
+                    let close = ui.button("Done").primary().clicked();
+                    (refresh, close)
+                });
+                ((selection != current).then(|| selection.map(str::to_owned)), refresh, close)
+            });
+        if let Some((selected, refresh, close)) = action {
+            if let Some(selected) = selected
+                && let Err(error) = self.session.set_microphone(selected)
+            {
+                self.session.notice =
+                    Some(format!("Could not save the microphone choice: {error}"));
+                ui.close_dialog(MICROPHONE_DIALOG);
+            }
+            if refresh {
+                self.session.refresh_microphones(ui.waker());
+            }
+            if close {
+                ui.close_dialog(MICROPHONE_DIALOG);
+            }
+        }
     }
 
     fn workspace(&mut self, ui: &mut Ui<'_>, target: Option<Target>) {
@@ -233,7 +306,9 @@ impl Desktop {
         }
         match self.page {
             Page::Collect => {
-                self.recorder(ui, target);
+                if self.review.is_none() {
+                    self.recorder(ui, target);
+                }
                 self.collection(ui);
             }
             Page::Practice => {
@@ -290,6 +365,11 @@ impl Desktop {
                 ui.text(label).muted();
                 ui.title(self.session.title(target).unwrap_or("No recording prompt"));
                 ui.text(instruction);
+                let replacing = self.session.data.take(target).is_some();
+                if replacing {
+                    ui.text("The original stays saved until the replacement is saved.")
+                        .muted();
+                }
                 if target.spoken() {
                     if let Some(source) = self.session.microphone_name() {
                         ui.text(format_args!("Microphone: {source}")).muted();
@@ -306,6 +386,8 @@ impl Desktop {
                         "Stop and save take"
                     } else if pending {
                         "Working…"
+                    } else if replacing {
+                        "Record replacement"
                     } else {
                         "Record take"
                     };
@@ -331,10 +413,6 @@ impl Desktop {
                 if !live {
                     ui.text("Connect a Sony head tracker to record.").muted();
                 }
-            } else if let Some(pair) = self.review {
-                ui.heading(format_args!("Review pair {}", pair.index));
-                ui.text("Choose Redo spoken or Redo silent to replace a take.")
-                    .muted();
             } else {
                 ui.heading("Collection complete");
                 ui.text("Review a take below, or train both motion models.")
@@ -346,6 +424,21 @@ impl Desktop {
     fn collection(&mut self, ui: &mut Ui<'_>) {
         let mut selected = None;
         let mut review = None;
+        let active_pair = self.review.or(match self.session.collection {
+            Some(Target::Pair(pair, _)) => Some(pair),
+            _ => None,
+        });
+        let reviewed_pair = active_pair
+            .filter(|&pair| {
+                self.session
+                    .data
+                    .take(Target::Pair(pair, Phase::Spoken))
+                    .is_some()
+            })
+            .or_else(|| self.session.data.latest_spoken_pair());
+        if let Some(pair) = reviewed_pair {
+            self.review_pair(ui, pair, &mut selected);
+        }
         ui.row().w_fill().gap(8).children(|ui| {
             ui.heading("Phrase pairs");
             ui.spacer();
@@ -355,6 +448,7 @@ impl Desktop {
                 .disabled(self.session.busy())
                 .clicked()
             {
+                self.session.stop_playback();
                 self.edits = Some(
                     self.session
                         .data
@@ -375,10 +469,6 @@ impl Desktop {
             }
         });
         let busy = self.session.busy();
-        let active_pair = self.review.or(match self.session.collection {
-            Some(Target::Pair(pair, _)) => Some(pair),
-            _ => None,
-        });
         for phrase in &self.session.data.phrases {
             let count = self.session.data.pair_count(phrase.id);
             let active = active_pair.is_some_and(|pair| pair.phrase == phrase.id);
@@ -444,9 +534,6 @@ impl Desktop {
                 }
             });
         }
-        if let Some(pair) = active_pair {
-            self.review_pair(ui, pair, &mut selected);
-        }
         ui.separator();
         ui.heading("Training controls");
         ui.flow().gap(8).children(|ui| {
@@ -472,10 +559,12 @@ impl Desktop {
             }
         });
         if let Some(pair) = review {
+            self.session.stop_playback();
             self.review = Some(pair);
             self.session.collection = None;
             self.session.notice = None;
         } else if let Some(target) = selected {
+            self.session.stop_playback();
             self.review = None;
             self.session.collection = Some(target);
             self.session.notice = None;
@@ -488,57 +577,58 @@ impl Desktop {
         let silent = self.session.data.take(Target::Pair(pair, Phase::Silent));
         let busy = self.session.busy();
         let mut retry = None;
-        let shown_spoken = spoken.or_else(|| {
-            self.session
-                .data
-                .takes
-                .iter()
-                .rev()
-                .find(|t| t.target.spoken() && t.superseded_by.is_none())
-        });
-        if let Some(take) = shown_spoken {
-            ui.text(format_args!("Spoken take · {}", take.title))
-                .muted();
-            match take.transcript.as_ref() {
-                Some(Transcript::Text(text)) if !text.is_empty() => {
-                    ui.text(text);
+        let mut play = None;
+        ui.card().w_fill().gap(8).children(|ui| {
+            if let Some(take) = spoken {
+                ui.heading(format_args!("Review: {}", take.title));
+                ui.text(format_args!("Pair {} · Spoken take", pair.index))
+                    .muted();
+                match take.transcript.as_ref() {
+                    Some(Transcript::Text(text)) if !text.is_empty() => {
+                        ui.text(text);
+                    }
+                    Some(Transcript::Text(_)) => {
+                        ui.text("Whistle returned an empty transcript.").muted();
+                    }
+                    Some(Transcript::Pending) if self.session.whistle.is_some() => {
+                        ui.text("Waiting for local Whistle…").muted();
+                    }
+                    Some(Transcript::Failed(error)) => {
+                        ui.text(error).muted();
+                        if ui.button("Retry transcript").ghost().clicked() {
+                            retry = Some(take.id);
+                        }
+                    }
+                    _ => {}
                 }
-                Some(Transcript::Text(_)) => {
-                    ui.text("Whistle returned an empty transcript.").muted();
-                }
-                Some(Transcript::Pending) if self.session.whistle.is_some() => {
-                    ui.text("Waiting for local Whistle…").muted();
-                }
-                Some(Transcript::Failed(error)) => {
-                    ui.text(error).muted();
-                    if ui.button("Retry transcript").ghost().clicked() {
-                        retry = Some(take.id);
+            }
+            ui.flow().gap(8).children(|ui| {
+                if let Some(take) = spoken {
+                    let playing = self.session.playing(take.id);
+                    if ui
+                        .button(if playing {
+                            "Stop playback"
+                        } else {
+                            "Play spoken take"
+                        })
+                        .outline()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        play = Some(take.id);
+                    }
+                    if ui.button("Redo spoken").ghost().disabled(busy).clicked() {
+                        *selected = Some(Target::Pair(pair, Phase::Spoken));
                     }
                 }
-                _ => {
-                    ui.text("WAV saved. Set up local Whistle for transcripts.")
-                        .muted();
+                if silent.is_some() && ui.button("Redo silent").ghost().disabled(busy).clicked() {
+                    *selected = Some(Target::Pair(pair, Phase::Silent));
                 }
-            }
-        }
-        ui.flow().gap(8).children(|ui| {
-            if ui
-                .button("Redo spoken")
-                .ghost()
-                .disabled(busy || spoken.is_none())
-                .clicked()
-            {
-                *selected = Some(Target::Pair(pair, Phase::Spoken));
-            }
-            if ui
-                .button("Redo silent")
-                .ghost()
-                .disabled(busy || silent.is_none())
-                .clicked()
-            {
-                *selected = Some(Target::Pair(pair, Phase::Silent));
-            }
+            });
         });
+        if let Some(id) = play {
+            self.session.toggle_playback(id, ui.waker());
+        }
         if let Some(id) = retry {
             self.session.retry_transcript(id);
         }
